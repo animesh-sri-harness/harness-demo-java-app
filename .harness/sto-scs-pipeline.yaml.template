@@ -94,6 +94,36 @@ pipeline:
                   steps:
                     - step:
                         type: Run
+                        name: Resolve Commit
+                        identifier: Resolve_Commit
+                        description: Reads the commit from the cloned workspace. A GitHub connector without API access makes Harness's built-in commit SHA expressions resolve to null, which would put null in image tags and attestations.
+                        timeout: 5m
+                        spec:
+                          connectorRef: account.harnessImage
+                          image: alpine:3.20
+                          shell: Sh
+                          command: |-
+                            set -eu
+                            apk add --no-cache git > /dev/null
+                            git config --global --add safe.directory /harness
+                            commit_sha=$(git rev-parse HEAD)
+                            short_sha=$(echo "${commit_sha}" | cut -c1-8)
+                            echo "commit_sha=${commit_sha} short_sha=${short_sha}"
+                          outputVariables:
+                            - name: commit_sha
+                              type: String
+                              value: commit_sha
+                            - name: short_sha
+                              type: String
+                              value: short_sha
+                        failureStrategies:
+                          - onFailure:
+                              errors:
+                                - AllErrors
+                              action:
+                                type: Abort
+                    - step:
+                        type: Run
                         name: Maven Verify
                         identifier: Maven_Verify
                         description: Compiles, runs unit and integration tests, enforces the JaCoCo coverage gate, runs Checkstyle, and writes target/app.jar plus the CycloneDX SBOM target/bom.json
@@ -132,7 +162,7 @@ pipeline:
                             VERSION=$(mvn --batch-mode --no-transfer-progress -q -DforceStdout help:evaluate -Dexpression=project.version | tail -1)
                             VERSION="${VERSION%-SNAPSHOT}"
                             [ -n "${VERSION}" ] || VERSION="1.0.0"
-                            SHORT_SHA=$(echo "<+codebase.commitSha>" | cut -c1-8)
+                            SHORT_SHA="${SHORT_SHA_IN}"
                             RELEASE_VERSION="${VERSION}-${SHORT_SHA}"
                             BRANCH="<+codebase.branch>"
                             if echo "${BRANCH}" | grep -qE '^(release/|main$|master$)'; then
@@ -148,6 +178,8 @@ pipeline:
                             echo "${RELEASE_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+' || { echo "ERROR: ${RELEASE_VERSION} is not SemVer"; exit 1; }
                             echo "SemVer OK: ${RELEASE_VERSION}"
                             export RELEASE_VERSION
+                          envVariables:
+                            SHORT_SHA_IN: <+execution.steps.Build_and_Test.steps.Resolve_Commit.output.outputVariables.short_sha>
                           outputVariables:
                             - name: RELEASE_VERSION
                               type: String
@@ -161,7 +193,7 @@ pipeline:
               - stepGroup:
                   name: Source Code Security Scans
                   identifier: Source_Code_Security_Scans
-                  description: SAST, secret detection and SCA in a single parallel block. Harness built-in scanners always run, commercial scanners run when enablePaidScanners is true. A scan over the severity threshold fails the stage, so nothing is pushed.
+                  description: SAST and secret detection in a single parallel block, plus Snyk source SCA when enabled. Harness built-in scanners always run, commercial scanners run when enablePaidScanners is true. Free dependency (SCA) findings come from the image scans below, which see every library packaged in the JAR. A scan over the severity threshold fails the stage, so nothing is pushed.
                   steps:
                     - parallel:
                         - step:
@@ -186,23 +218,6 @@ pipeline:
                             name: Secrets - Gitleaks
                             identifier: Gitleaks_Secret_Detection
                             timeout: 10m
-                            spec:
-                              mode: orchestration
-                              config: default
-                              target:
-                                type: repository
-                                detection: manual
-                                name: harness-demo-java-app
-                                variant: <+codebase.branch>
-                              advanced:
-                                log:
-                                  level: info
-                                fail_on_severity: <+pipeline.variables.failOnSeverity>
-                        - step:
-                            type: OsvScanner
-                            name: SCA - OSV Scanner
-                            identifier: OSV_Scanner_SCA
-                            timeout: 15m
                             spec:
                               mode: orchestration
                               config: default
@@ -354,7 +369,7 @@ pipeline:
                           shell: Sh
                           command: |-
                             set -eu
-                            docker build -f Dockerfile.runtime -t <+pipeline.variables.image>:<+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION> --build-arg APP_VERSION=<+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION> --build-arg VCS_REF=<+codebase.commitSha> .
+                            docker build -f Dockerfile.runtime -t <+pipeline.variables.image>:<+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION> --build-arg APP_VERSION=<+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION> --build-arg VCS_REF=<+execution.steps.Build_and_Test.steps.Resolve_Commit.output.outputVariables.commit_sha> .
                             docker images <+pipeline.variables.image>
                     - parallel:
                         - step:
@@ -447,7 +462,7 @@ pipeline:
                           context: .
                           buildArgs:
                             APP_VERSION: <+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION>
-                            VCS_REF: <+codebase.commitSha>
+                            VCS_REF: <+execution.steps.Build_and_Test.steps.Resolve_Commit.output.outputVariables.commit_sha>
                     - step:
                         type: SscaOrchestration
                         name: Image SBOM
@@ -514,13 +529,13 @@ pipeline:
                     command: |-
                       cat > evidence.json <<EOF
                       {
-                        "source": {"repo": "<+codebase.repoUrl>", "branch": "<+codebase.branch>", "commit": "<+codebase.commitSha>"},
+                        "source": {"repo": "<+codebase.repoUrl>", "branch": "<+codebase.branch>", "commit": "<+execution.steps.Build_and_Test.steps.Resolve_Commit.output.outputVariables.commit_sha>"},
                         "build": {"image": "<+pipeline.variables.registry>/<+pipeline.variables.image>", "version": "<+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION>"},
                         "pipeline": {"execution_id": "<+pipeline.executionId>", "execution_url": "<+pipeline.executionUrl>", "triggered_by": "<+pipeline.triggeredBy.email>", "trigger_type": "<+pipeline.triggerType>"},
                         "security_scans": {
                           "sast": ["semgrep"],
                           "secrets": ["gitleaks"],
-                          "sca": ["osv-scanner"],
+                          "sca": ["aqua-trivy-image", "grype-image"],
                           "image": ["aqua-trivy", "grype"],
                           "repo_sbom": "syft spdx-json",
                           "paid_scanners_enabled": "<+pipeline.variables.enablePaidScanners>",

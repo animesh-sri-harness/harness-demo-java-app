@@ -186,9 +186,9 @@ Assurance (SCS) end to end:
 | Phase | Steps | What it shows |
 |---|---|---|
 | Build | `mvn clean verify`, version resolution | Tests, JaCoCo gate, Checkstyle, `target/app.jar`, CycloneDX `target/bom.json`, SemVer tag, no `latest` |
-| Source scans (parallel) | Semgrep (SAST), Gitleaks (secrets), OSV (SCA); Snyk, SonarQube and Checkmarx One when `enablePaidScanners=true` | Free Harness scanners alongside the commercial ones, one target and variant per branch |
+| Source scans (parallel) | Semgrep (SAST), Gitleaks (secrets); Snyk (SAST and SCA), SonarQube and Checkmarx One when `enablePaidScanners=true` | Free Harness scanners alongside the commercial ones, one target and variant per branch |
 | SCS repo SBOM | SBOM Orchestration (Syft, SPDX) | Source tree inventory under Code Repositories |
-| Image scans | local `docker build`, then Trivy and Grype (plus Snyk when enabled) | The image is scanned before anything is pushed |
+| Image scans | local `docker build`, then Trivy and Grype (plus Snyk when enabled) | The image is scanned before anything is pushed. These also provide the free dependency (SCA) findings, because they see every library packaged in the JAR |
 | Push and attest | Push to Harness Artifact Registry, image SBOM, SLSA provenance, image signature | Keyless attested supply-chain evidence |
 | Evidence | `evidence.json` plus cosign attestation | Runs even when a scan blocked the build |
 
@@ -216,12 +216,26 @@ skipped otherwise.
 | `main` | none (the code is clean) | none | Many. Spring Boot is held at 3.5.7 on purpose |
 | `demo/insecure-code` | Semgrep findings from the inert `demo-insecure` code | Gitleaks finding from a fake credential | Same as `main` |
 
-On `main`, a report-only run found 57 deduplicated issues: 20 from OSV and 37 from Trivy, which also
-reports Alpine OS packages. The numbers move over time as new advisories are published.
+On `main`, a report-only run found 57 deduplicated issues, all from the image scans: 20 from Trivy and
+37 from Grype, covering Tomcat, Spring MVC and Jackson inside the JAR plus Alpine OS packages. The
+numbers move over time as new advisories are published.
+
+Why there is no free source-level SCA step: Spring Boot manages most dependency versions through its
+parent, so scanners that read `pom.xml` alone (OSV, and Trivy in filesystem mode) cannot resolve them.
+OSV reported 0 findings from `pom.xml`, `trivy fs` ignores JAR files, and resolving the tree online
+hits Maven Central rate limits on shared CI addresses. The image scans are therefore the free SCA
+source, and Snyk adds source-level SCA when licensed.
 
 The insecure code lives only on `demo/insecure-code`, behind the `demo-insecure` Spring profile, so
 it is never active in a default build. Run the pipeline on both branches to show STO comparing a
 variant against its baseline.
+
+### Connector note
+
+A GitHub connector without API access can clone the repository but cannot look up commit metadata, so
+Harness expressions such as `<+codebase.commitSha>` resolve to `null`. The template therefore reads the
+commit from the cloned workspace with `git rev-parse` in its first step and uses that for image tags,
+labels and attestations.
 
 ### Remediation walkthrough
 
