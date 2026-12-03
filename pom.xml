@@ -145,6 +145,10 @@
               <goal>check</goal>
             </goals>
             <configuration>
+              <excludes>
+                <!-- Inert demo-only code, see InsecureDemoController -->
+                <exclude>io/harness/demo/insecure/**</exclude>
+              </excludes>
               <rules>
                 <rule>
                   <element>BUNDLE</element>

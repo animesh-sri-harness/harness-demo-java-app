@@ -1,5 +1,11 @@
 # Harness Demo Java App
 
+> **Warning: this is the `demo/insecure-code` branch.** It adds intentionally insecure code
+> (`io.harness.demo.insecure`) and fake credentials (`application-demo-insecure.yml`) so that SAST
+> and secret scanners have findings to report. The code is registered only under the
+> `demo-insecure` Spring profile, which nothing enables by default. Do not deploy this branch with
+> that profile outside a disposable demo environment. `main` stays clean.
+
 A production-shaped Spring Boot web application for testing Harness CI, CD, STO, blue-green,
 and canary pipelines. The application exposes its version, release color, environment, and
 hostname so that traffic switching and weighted rollout behavior are easy to verify.

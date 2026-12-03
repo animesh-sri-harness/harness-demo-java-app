@@ -1,0 +1,6 @@
+# DEMO ONLY. Fake credentials committed on purpose so secret scanners such as Gitleaks have
+# something to find. These values grant access to nothing. Loaded only with the demo-insecure profile.
+demo:
+  legacy-billing:
+    api-key: "kT9xQ2mV7bLw4RzP8nHs3YcA6dFgJe1U"
+    db-password: "Zq7Lm2Xp9Rt4Vb8NcW3yHd6KsFa1Ge5J"
