@@ -1,0 +1,18 @@
+# Values for the Harness Kubernetes service. Harness expressions are resolved at deploy time; the
+# manifests under templates/ are Go templates because Kubernetes object files cannot contain
+# Harness expressions directly.
+name: harness-demo-java-app
+namespace: <+infra.namespace>
+image: <+artifacts.primary.image>
+appVersion: <+artifacts.primary.tag>
+environment: <+env.identifier>
+releaseColor: stable
+replicas: 1
+
+# Credentials for pulling from a private registry. Harness fills this in when the artifact source
+# can supply a pull secret; otherwise it stays empty or "null" and is ignored.
+dockercfg: <+artifacts.primary.imagePullSecret>
+
+# Optional: name of an image pull secret that already exists in the namespace. Used when dockercfg is
+# not provided, for example a Harness Artifact Registry token created once per namespace.
+pullSecretName: ""
