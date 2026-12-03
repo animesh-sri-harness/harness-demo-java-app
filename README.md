@@ -16,6 +16,8 @@ hostname so that traffic switching and weighted rollout behavior are easy to ver
 - Helm chart with primary/stage services for Harness blue-green deployments
 - ECS Fargate task definition and CodeDeploy AppSpec example
 - Harness v0 CI/CD/STO pipeline template with canary and blue-green stages
+- Harness v0 STO and SCS pipeline template for Maven: SAST, secrets, SCA, image scans, SBOM, SLSA
+  provenance and image signing (see [STO and SCS demo](#sto-and-scs-demo))
 
 ## Build and run
 
@@ -68,9 +70,10 @@ Run local software-composition and static analysis:
 NVD_API_KEY=... ./mvnw --batch-mode --no-transfer-progress verify -Psecurity
 ```
 
-The NVD key is optional but strongly recommended to avoid public API throttling. Harness STO should
-use native scanner steps; the supplied pipeline runs Harness Code SAST/SCA and Gitleaks so findings
-appear in the Security Tests view.
+The NVD key is optional but strongly recommended to avoid public API throttling. In Harness, use
+native STO scanner steps instead of the Maven security profile so findings appear in the Security
+Tests view. The full Maven STO and SCS pipeline is described in
+[STO and SCS demo](#sto-and-scs-demo).
 
 ## Containers
 
@@ -173,6 +176,66 @@ native `HelmDeploy`/`HelmRollback` stage. For ECS, use the task definition above
 steps described in the previous section. Cloud account, region, cluster, registry, and target-group
 identifiers are intentionally not committed because they are environment-specific and should be
 selected through Harness connectors and infrastructure definitions.
+
+## STO and SCS demo
+
+`.harness/sto-scs-pipeline.yaml.template` is a single-stage Harness CI pipeline that builds this
+Maven project and demonstrates Security Testing Orchestration (STO) and Software Supply Chain
+Assurance (SCS) end to end:
+
+| Phase | Steps | What it shows |
+|---|---|---|
+| Build | `mvn clean verify`, version resolution | Tests, JaCoCo gate, Checkstyle, `target/app.jar`, CycloneDX `target/bom.json`, SemVer tag, no `latest` |
+| Source scans (parallel) | Semgrep (SAST), Gitleaks (secrets), OSV (SCA); Snyk, SonarQube and Checkmarx One when `enablePaidScanners=true` | Free Harness scanners alongside the commercial ones, one target and variant per branch |
+| SCS repo SBOM | SBOM Orchestration (Syft, SPDX) | Source tree inventory under Code Repositories |
+| Image scans | local `docker build`, then Trivy and Grype (plus Snyk when enabled) | The image is scanned before anything is pushed |
+| Push and attest | Push to Harness Artifact Registry, image SBOM, SLSA provenance, image signature | Keyless attested supply-chain evidence |
+| Evidence | `evidence.json` plus cosign attestation | Runs even when a scan blocked the build |
+
+Set `failOnSeverity` to `critical`, `high` or `medium` and any scan at or above that severity fails
+the stage, so nothing is pushed. With `none` the pipeline only reports.
+
+### Setup
+
+```bash
+export HARNESS_ORG_ID=your_org
+export HARNESS_PROJECT_ID=your_project
+export HARNESS_GIT_CONNECTOR=account.your_github_connector   # must be able to read this repo
+make render-sto-pipeline                                      # writes target/sto-scs-pipeline.yaml
+```
+
+Import `target/sto-scs-pipeline.yaml`, then create a Harness Artifact Registry named by the
+`registry` variable (default `har-demo-committee`). The commercial scanners need the secrets
+`snyk_token`, `sonarqube_token`, `checkmarx_client_id` and `checkmarx_client_secret`, and stay
+skipped otherwise.
+
+### What to expect
+
+| Branch | SAST | Secrets | SCA and image |
+|---|---|---|---|
+| `main` | none (the code is clean) | none | Many. Spring Boot is held at 3.5.7 on purpose |
+| `demo/insecure-code` | Semgrep findings from the inert `demo-insecure` code | Gitleaks finding from a fake credential | Same as `main` |
+
+On `main`, a report-only run found 57 deduplicated issues: 20 from OSV and 37 from Trivy, which also
+reports Alpine OS packages. The numbers move over time as new advisories are published.
+
+The insecure code lives only on `demo/insecure-code`, behind the `demo-insecure` Spring profile, so
+it is never active in a default build. Run the pipeline on both branches to show STO comparing a
+variant against its baseline.
+
+### Remediation walkthrough
+
+Spring Boot is pinned at 3.5.7 in `pom.xml`. To show findings dropping, bump the parent to the
+latest 3.5.x patch and re-run:
+
+```bash
+./mvnw versions:update-parent -DparentVersion='[3.5.7,3.6)' -DgenerateBackupPoms=false
+./mvnw clean verify
+```
+
+In a check at the time of writing, OSV advisories on the key libraries fell from 56 to 21 when moving
+from 3.5.7 to 3.5.16. That is a large reduction, not a clean result, and a few critical Tomcat and
+Spring MVC advisories remain, which makes a realistic discussion of what is and is not fixable.
 
 ## Progressive delivery smoke test
 

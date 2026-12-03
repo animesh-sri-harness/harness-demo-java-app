@@ -4,6 +4,10 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
 
+  <!--
+    Demo note: Spring Boot is intentionally held at 3.5.7 so that SCA and image scans have real findings to
+    show. To demonstrate remediation, bump this to the newest 3.5.x patch and re-run the STO pipeline.
+  -->
   <parent>
     <groupId>org.springframework.boot</groupId>
     <artifactId>spring-boot-starter-parent</artifactId>

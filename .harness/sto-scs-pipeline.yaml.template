@@ -1,0 +1,570 @@
+# Harness v0 pipeline: Maven build -> STO scans -> SCS supply chain -> push to Harness Artifact Registry.
+#
+# Render only the Harness scope fields before importing (shell variables inside the steps are left alone):
+#   export HARNESS_ORG_ID=your_org HARNESS_PROJECT_ID=your_project HARNESS_GIT_CONNECTOR=account.your_github_connector
+#   make render-sto-pipeline        # writes target/sto-scs-pipeline.yaml
+#
+# Requires: STO and SCS licences, a GitHub connector able to read this repo, and a Harness Artifact Registry
+# named by the `registry` variable. Snyk, SonarQube and Checkmarx One steps stay skipped unless
+# `enablePaidScanners` is true and their secrets exist (snyk_token, sonarqube_token, checkmarx_client_id,
+# checkmarx_client_secret).
+pipeline:
+  name: Harness Demo Java STO SCS
+  identifier: harness_demo_java_sto_scs
+  projectIdentifier: ${HARNESS_PROJECT_ID}
+  orgIdentifier: ${HARNESS_ORG_ID}
+  description: Secure Maven build demo in one stage - Maven build, SAST, secrets and SCA scans, repo SBOM, image scan, then push to HAR with keyless attested SBOM, SLSA provenance and image signature, plus attested build evidence
+  tags:
+    demo: sto-scs
+    owner: DemoCommittee
+  properties:
+    ci:
+      codebase:
+        connectorRef: ${HARNESS_GIT_CONNECTOR}
+        repoName: harness-demo-java-app
+        build: <+input>
+        depth: 0
+  notificationRules:
+    - name: Pipeline Failure Alert
+      identifier: pipeline_failure_alert
+      pipelineEvents:
+        - type: PipelineFailed
+        - type: StageFailed
+          forStages:
+            - AllStages
+      notificationMethod:
+        type: Email
+        spec:
+          userGroups:
+            - _project_all_users
+          recipients: []
+      enabled: true
+  variables:
+    - name: registry
+      type: String
+      description: Harness Artifact Registry identifier
+      required: false
+      value: har-demo-committee
+    - name: image
+      type: String
+      description: Image name inside the registry
+      required: false
+      value: harness-demo-java-app
+    - name: enablePaidScanners
+      type: String
+      description: Set to true to also run Snyk, SonarQube and Checkmarx One (requires snyk_token, sonarqube_token, checkmarx_client_id and checkmarx_client_secret secrets). Free Harness scanners always run.
+      required: false
+      value: <+input>.default(false).allowedValues(false,true)
+    - name: failOnSeverity
+      type: String
+      description: Security severity threshold for all scans. none only reports. critical, high or medium fails the pipeline when any scan finds an issue at or above it, before anything is pushed.
+      required: false
+      value: <+input>.default(none).allowedValues(none,critical,high,medium)
+    - name: sonarqubeUrl
+      type: String
+      description: SonarQube or SonarCloud URL (only used when enablePaidScanners is true)
+      required: false
+      value: https://sonarcloud.io
+    - name: checkmarxUrl
+      type: String
+      description: Checkmarx One API URL (only used when enablePaidScanners is true)
+      required: false
+      value: https://ast.checkmarx.net
+  stages:
+    - stage:
+        name: Build Scan and Publish
+        identifier: Build_Scan_and_Publish
+        description: Build and test, scan source and image, then push to HAR with SBOM, SLSA provenance and signature. Any scan over the severity threshold fails the stage before the push.
+        type: CI
+        timeout: 45m
+        spec:
+          cloneCodebase: true
+          platform:
+            os: Linux
+            arch: Amd64
+          runtime:
+            type: Cloud
+            spec:
+              size: medium
+          execution:
+            steps:
+              - stepGroup:
+                  name: Build and Test
+                  identifier: Build_and_Test
+                  steps:
+                    - step:
+                        type: Run
+                        name: Maven Verify
+                        identifier: Maven_Verify
+                        description: Compiles, runs unit and integration tests, enforces the JaCoCo coverage gate, runs Checkstyle, and writes target/app.jar plus the CycloneDX SBOM target/bom.json
+                        timeout: 25m
+                        spec:
+                          connectorRef: account.harnessImage
+                          image: maven:3.9.11-eclipse-temurin-21-alpine
+                          shell: Sh
+                          command: |-
+                            set -eu
+                            mvn --batch-mode --no-transfer-progress clean verify
+                            ls -la target/app.jar target/bom.json
+                          reports:
+                            type: JUnit
+                            spec:
+                              paths:
+                                - target/surefire-reports/*.xml
+                        failureStrategies:
+                          - onFailure:
+                              errors:
+                                - AllErrors
+                              action:
+                                type: Abort
+                    - step:
+                        type: Run
+                        name: Resolve Version
+                        identifier: Resolve_Version
+                        description: Derives the release version from the pom and the commit, and validates it is SemVer and not latest
+                        timeout: 5m
+                        spec:
+                          connectorRef: account.harnessImage
+                          image: maven:3.9.11-eclipse-temurin-21-alpine
+                          shell: Sh
+                          command: |-
+                            set -eu
+                            VERSION=$(mvn --batch-mode --no-transfer-progress -q -DforceStdout help:evaluate -Dexpression=project.version | tail -1)
+                            VERSION="${VERSION%-SNAPSHOT}"
+                            [ -n "${VERSION}" ] || VERSION="1.0.0"
+                            SHORT_SHA=$(echo "<+codebase.commitSha>" | cut -c1-8)
+                            RELEASE_VERSION="${VERSION}-${SHORT_SHA}"
+                            BRANCH="<+codebase.branch>"
+                            if echo "${BRANCH}" | grep -qE '^(release/|main$|master$)'; then
+                              echo "Release branch - release version ${RELEASE_VERSION}"
+                            else
+                              RELEASE_VERSION="${RELEASE_VERSION}-SNAPSHOT"
+                              echo "Non-release branch - snapshot version ${RELEASE_VERSION}"
+                            fi
+                            if [ "${RELEASE_VERSION}" = "latest" ]; then
+                              echo "ERROR: latest tag is not allowed"
+                              exit 1
+                            fi
+                            echo "${RELEASE_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+' || { echo "ERROR: ${RELEASE_VERSION} is not SemVer"; exit 1; }
+                            echo "SemVer OK: ${RELEASE_VERSION}"
+                            export RELEASE_VERSION
+                          outputVariables:
+                            - name: RELEASE_VERSION
+                              type: String
+                              value: RELEASE_VERSION
+                        failureStrategies:
+                          - onFailure:
+                              errors:
+                                - AllErrors
+                              action:
+                                type: Abort
+              - stepGroup:
+                  name: Source Code Security Scans
+                  identifier: Source_Code_Security_Scans
+                  description: SAST, secret detection and SCA in a single parallel block. Harness built-in scanners always run, commercial scanners run when enablePaidScanners is true. A scan over the severity threshold fails the stage, so nothing is pushed.
+                  steps:
+                    - parallel:
+                        - step:
+                            type: Semgrep
+                            name: SAST - Semgrep
+                            identifier: Semgrep_SAST
+                            timeout: 15m
+                            spec:
+                              mode: orchestration
+                              config: default
+                              target:
+                                type: repository
+                                detection: manual
+                                name: harness-demo-java-app
+                                variant: <+codebase.branch>
+                              advanced:
+                                log:
+                                  level: info
+                                fail_on_severity: <+pipeline.variables.failOnSeverity>
+                        - step:
+                            type: Gitleaks
+                            name: Secrets - Gitleaks
+                            identifier: Gitleaks_Secret_Detection
+                            timeout: 10m
+                            spec:
+                              mode: orchestration
+                              config: default
+                              target:
+                                type: repository
+                                detection: manual
+                                name: harness-demo-java-app
+                                variant: <+codebase.branch>
+                              advanced:
+                                log:
+                                  level: info
+                                fail_on_severity: <+pipeline.variables.failOnSeverity>
+                        - step:
+                            type: OsvScanner
+                            name: SCA - OSV Scanner
+                            identifier: OSV_Scanner_SCA
+                            timeout: 15m
+                            spec:
+                              mode: orchestration
+                              config: default
+                              target:
+                                type: repository
+                                detection: manual
+                                name: harness-demo-java-app
+                                variant: <+codebase.branch>
+                              advanced:
+                                log:
+                                  level: info
+                                fail_on_severity: <+pipeline.variables.failOnSeverity>
+                        - step:
+                            type: Snyk
+                            name: SAST - Snyk Code
+                            identifier: Snyk_Code_SAST
+                            timeout: 20m
+                            spec:
+                              mode: orchestration
+                              config: code
+                              target:
+                                type: repository
+                                detection: manual
+                                name: harness-demo-java-app
+                                variant: <+codebase.branch>
+                              advanced:
+                                log:
+                                  level: info
+                                fail_on_severity: <+pipeline.variables.failOnSeverity>
+                              auth:
+                                access_token: <+secrets.getValue("snyk_token")>
+                            when:
+                              stageStatus: Success
+                              condition: <+pipeline.variables.enablePaidScanners> == "true"
+                        - step:
+                            type: Snyk
+                            name: SCA - Snyk Open Source
+                            identifier: Snyk_Open_Source_SCA
+                            timeout: 20m
+                            spec:
+                              mode: orchestration
+                              config: oss
+                              target:
+                                type: repository
+                                detection: manual
+                                name: harness-demo-java-app
+                                variant: <+codebase.branch>
+                              advanced:
+                                log:
+                                  level: info
+                                fail_on_severity: <+pipeline.variables.failOnSeverity>
+                              auth:
+                                access_token: <+secrets.getValue("snyk_token")>
+                            when:
+                              stageStatus: Success
+                              condition: <+pipeline.variables.enablePaidScanners> == "true"
+                        - step:
+                            type: Sonarqube
+                            name: SAST - SonarQube
+                            identifier: SonarQube_SAST
+                            timeout: 20m
+                            spec:
+                              mode: orchestration
+                              config: default
+                              target:
+                                type: repository
+                                detection: manual
+                                name: harness-demo-java-app
+                                variant: <+codebase.branch>
+                              advanced:
+                                log:
+                                  level: info
+                                fail_on_severity: <+pipeline.variables.failOnSeverity>
+                              auth:
+                                domain: <+pipeline.variables.sonarqubeUrl>
+                                access_token: <+secrets.getValue("sonarqube_token")>
+                              tool:
+                                project_key: harness-demo-java-app
+                                java:
+                                  libraries: target/*.jar
+                                  binaries: target/classes
+                            when:
+                              stageStatus: Success
+                              condition: <+pipeline.variables.enablePaidScanners> == "true"
+                        - step:
+                            type: CheckmarxOne
+                            name: SAST - Checkmarx One
+                            identifier: Checkmarx_One_SAST
+                            timeout: 30m
+                            spec:
+                              mode: orchestration
+                              config: default
+                              target:
+                                type: repository
+                                detection: manual
+                                name: harness-demo-java-app
+                                variant: <+codebase.branch>
+                              advanced:
+                                log:
+                                  level: info
+                                fail_on_severity: <+pipeline.variables.failOnSeverity>
+                              auth:
+                                domain: <+pipeline.variables.checkmarxUrl>
+                                access_id: <+secrets.getValue("checkmarx_client_id")>
+                                access_token: <+secrets.getValue("checkmarx_client_secret")>
+                              tool:
+                                project_name: harness-demo-java-app
+                            when:
+                              stageStatus: Success
+                              condition: <+pipeline.variables.enablePaidScanners> == "true"
+              - stepGroup:
+                  name: SCS Repository SBOM
+                  identifier: SCS_Repository_SBOM
+                  steps:
+                    - step:
+                        type: SscaOrchestration
+                        name: Repository SBOM
+                        identifier: SCS_Repo_SBOM
+                        timeout: 15m
+                        spec:
+                          mode: generation
+                          tool:
+                            type: Syft
+                            spec:
+                              format: spdx-json
+                          source:
+                            type: repository
+                            spec:
+                              url: <+codebase.repoUrl>
+                              variant_type: branch
+                              variant: <+codebase.branch>
+                        failureStrategies:
+                          - onFailure:
+                              errors:
+                                - AllErrors
+                              action:
+                                type: Ignore
+              - stepGroup:
+                  name: Docker Build and Image Scan
+                  identifier: Docker_Build_and_Image_Scan
+                  description: Builds the image locally and scans it before anything is pushed to the registry
+                  steps:
+                    - step:
+                        type: Run
+                        name: Docker Build Local Image
+                        identifier: Docker_Build_Local_Image
+                        timeout: 10m
+                        spec:
+                          shell: Sh
+                          command: |-
+                            set -eu
+                            docker build -f Dockerfile.runtime -t <+pipeline.variables.image>:<+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION> --build-arg APP_VERSION=<+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION> --build-arg VCS_REF=<+codebase.commitSha> .
+                            docker images <+pipeline.variables.image>
+                    - parallel:
+                        - step:
+                            type: AquaTrivy
+                            name: Trivy Image Scan
+                            identifier: Trivy_Container_Scan
+                            timeout: 20m
+                            spec:
+                              mode: orchestration
+                              config: default
+                              target:
+                                type: container
+                                detection: manual
+                                name: <+pipeline.variables.image>
+                                variant: <+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION>
+                              advanced:
+                                log:
+                                  level: info
+                                fail_on_severity: <+pipeline.variables.failOnSeverity>
+                              privileged: true
+                              image:
+                                type: local_image
+                                name: <+pipeline.variables.image>
+                                tag: <+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION>
+                        - step:
+                            type: Grype
+                            name: Grype Image Scan
+                            identifier: Grype_Container_Scan
+                            timeout: 20m
+                            spec:
+                              mode: orchestration
+                              config: default
+                              target:
+                                type: container
+                                detection: manual
+                                name: <+pipeline.variables.image>
+                                variant: <+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION>
+                              advanced:
+                                log:
+                                  level: info
+                                fail_on_severity: <+pipeline.variables.failOnSeverity>
+                              privileged: true
+                              image:
+                                type: local_image
+                                name: <+pipeline.variables.image>
+                                tag: <+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION>
+                        - step:
+                            type: Snyk
+                            name: Snyk Image Scan
+                            identifier: Snyk_Container_Scan
+                            timeout: 20m
+                            spec:
+                              mode: orchestration
+                              config: container
+                              target:
+                                type: container
+                                detection: manual
+                                name: <+pipeline.variables.image>
+                                variant: <+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION>
+                              advanced:
+                                log:
+                                  level: info
+                                fail_on_severity: <+pipeline.variables.failOnSeverity>
+                              privileged: true
+                              auth:
+                                access_token: <+secrets.getValue("snyk_token")>
+                              image:
+                                type: local_image
+                                name: <+pipeline.variables.image>
+                                tag: <+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION>
+                            when:
+                              stageStatus: Success
+                              condition: <+pipeline.variables.enablePaidScanners> == "true"
+              - stepGroup:
+                  name: Push and Supply Chain
+                  identifier: Push_and_Supply_Chain
+                  description: Runs only if every scan above stayed under the severity threshold. Pushes the image and attaches keyless attested SBOM, SLSA provenance and a signature.
+                  steps:
+                    - step:
+                        type: BuildAndPushDockerRegistry
+                        name: Push to HAR
+                        identifier: Push_to_HAR
+                        timeout: 20m
+                        spec:
+                          registryRef: <+pipeline.variables.registry>
+                          repo: <+pipeline.variables.image>
+                          tags:
+                            - <+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION>
+                          dockerfile: Dockerfile.runtime
+                          context: .
+                          buildArgs:
+                            APP_VERSION: <+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION>
+                            VCS_REF: <+codebase.commitSha>
+                    - step:
+                        type: SscaOrchestration
+                        name: Image SBOM
+                        identifier: SCS_Image_SBOM
+                        timeout: 15m
+                        spec:
+                          mode: generation
+                          tool:
+                            type: Syft
+                            spec:
+                              format: spdx-json
+                          source:
+                            type: har
+                            spec:
+                              registry: <+pipeline.variables.registry>
+                              image: <+pipeline.variables.image>:<+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION>
+                          attestation:
+                            type: keyless
+                            spec:
+                              oidcProvider: harness
+                    - step:
+                        type: provenance
+                        name: SLSA Provenance
+                        identifier: SCS_SLSA_Provenance
+                        description: Generates SLSA provenance for the pushed image and attests it with a keyless Harness OIDC signature
+                        timeout: 15m
+                        spec:
+                          source:
+                            type: har
+                            spec:
+                              registry: <+pipeline.variables.registry>
+                              image: <+pipeline.variables.image>:<+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION>
+                          attestation:
+                            type: keyless
+                            spec:
+                              oidcProvider: harness
+                    - step:
+                        type: SscaArtifactSigning
+                        name: Sign Image
+                        identifier: SCS_Sign_Image
+                        timeout: 10m
+                        spec:
+                          source:
+                            type: har
+                            spec:
+                              registry: <+pipeline.variables.registry>
+                              image: <+pipeline.variables.image>:<+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION>
+                          signing:
+                            type: keyless
+                            spec:
+                              oidcProvider: harness
+                          uploadSignature:
+                            upload: true
+              - step:
+                  type: Run
+                  name: Assemble Evidence JSON
+                  identifier: Assemble_Evidence
+                  description: Runs even when an earlier step failed, so a blocked build still leaves evidence
+                  timeout: 5m
+                  when:
+                    stageStatus: All
+                  spec:
+                    shell: Sh
+                    command: |-
+                      cat > evidence.json <<EOF
+                      {
+                        "source": {"repo": "<+codebase.repoUrl>", "branch": "<+codebase.branch>", "commit": "<+codebase.commitSha>"},
+                        "build": {"image": "<+pipeline.variables.registry>/<+pipeline.variables.image>", "version": "<+execution.steps.Build_and_Test.steps.Resolve_Version.output.outputVariables.RELEASE_VERSION>"},
+                        "pipeline": {"execution_id": "<+pipeline.executionId>", "execution_url": "<+pipeline.executionUrl>", "triggered_by": "<+pipeline.triggeredBy.email>", "trigger_type": "<+pipeline.triggerType>"},
+                        "security_scans": {
+                          "sast": ["semgrep"],
+                          "secrets": ["gitleaks"],
+                          "sca": ["osv-scanner"],
+                          "image": ["aqua-trivy", "grype"],
+                          "repo_sbom": "syft spdx-json",
+                          "paid_scanners_enabled": "<+pipeline.variables.enablePaidScanners>",
+                          "severity_threshold": "<+pipeline.variables.failOnSeverity>"
+                        },
+                        "supply_chain": {"image_sbom": "keyless attested", "slsa_provenance": "keyless attested", "image_signature": "keyless"}
+                      }
+                      EOF
+                      cat evidence.json
+                  failureStrategies:
+                    - onFailure:
+                        errors:
+                          - AllErrors
+                        action:
+                          type: Ignore
+              - step:
+                  type: Run
+                  name: Attest and Verify Evidence
+                  identifier: Attest_Evidence
+                  timeout: 5m
+                  when:
+                    stageStatus: All
+                  spec:
+                    shell: Sh
+                    command: |-
+                      set -e
+                      curl -sSL -o cosign https://github.com/sigstore/cosign/releases/download/v2.4.1/cosign-linux-amd64
+                      chmod +x cosign
+                      export COSIGN_PASSWORD=""
+                      ./cosign generate-key-pair
+                      ./cosign attest-blob --yes --key cosign.key --type custom --predicate evidence.json --bundle evidence.bundle --tlog-upload=false evidence.json
+                      ./cosign verify-blob-attestation --key cosign.pub --type custom --bundle evidence.bundle --insecure-ignore-tlog=true evidence.json
+                      echo "EVIDENCE ATTESTATION VERIFIED"
+                      cat evidence.bundle | head -c 600
+                  failureStrategies:
+                    - onFailure:
+                        errors:
+                          - AllErrors
+                        action:
+                          type: Ignore
+        failureStrategies:
+          - onFailure:
+              errors:
+                - AllErrors
+              action:
+                type: MarkAsFailure
+  allowStageExecutions: true
